@@ -45,6 +45,12 @@ def conn() -> sqlite3.Connection:
     return _conn
 
 
+def _commit() -> None:
+    """共享连接上的提交与服务层写临界区同闸串行，避免提交撞在途语句。"""
+    with locks_svc.DB_WRITE:
+        conn().commit()
+
+
 @app.on_event("startup")
 def _startup() -> None:
     conn()
@@ -169,7 +175,7 @@ def api_yarn_create(
 ):
     u = _user(authorization, x_token, write=True)
     item = yarn_svc.create_lot(conn(), body.lot_code, body.fiber, body.denier, body.note, u["username"])
-    conn().commit()
+    _commit()
     return {"ok": True, "item": item}
 
 
@@ -188,7 +194,7 @@ def api_yarn_patch(
 ):
     u = _user(authorization, x_token, write=True)
     item = yarn_svc.update_lot_meta(conn(), lot_id, body.fiber, body.denier, body.note, u["username"])
-    conn().commit()
+    _commit()
     return {"ok": True, "item": item}
 
 
@@ -200,7 +206,7 @@ def api_yarn_lock(
 ):
     u = _user(authorization, x_token, write=True)
     item = yarn_svc.lock_lot(conn(), lot_id, u["username"])
-    conn().commit()
+    _commit()
     return {"ok": True, "item": item}
 
 
@@ -231,7 +237,7 @@ def api_spool_add(
     item = yarn_svc.add_spool(
         conn(), body.lot_id, body.spool_code, body.residual_m, body.rack_bay, u["username"]
     )
-    conn().commit()
+    _commit()
     return {"ok": True, "item": item}
 
 
@@ -288,7 +294,7 @@ def api_open_run(
         u["username"],
         body.note,
     )
-    conn().commit()
+    _commit()
     return {"ok": True, "item": item}
 
 
@@ -306,10 +312,14 @@ def api_add_reading(
     x_token: str | None = Header(None),
 ):
     u = _user(authorization, x_token, write=True)
-    item = twist_svc.add_reading(
-        conn(), run_id, body.tpi_value, body.tension_n, u["username"], body.source
-    )
-    conn().commit()
+    try:
+        item = twist_svc.add_reading(
+            conn(), run_id, body.tpi_value, body.tension_n, u["username"], body.source
+        )
+    except RuleError:
+        _commit()  # 拒写痕落库可见；正式读数表保持零新增行
+        raise
+    _commit()
     return {"ok": True, "item": item}
 
 
@@ -327,7 +337,7 @@ def api_feed(
 ):
     u = _user(authorization, x_token, write=True)
     item = twist_svc.feed_meters(conn(), run_id, body.spool_id, body.meters, u["username"])
-    conn().commit()
+    _commit()
     return {"ok": True, "item": item}
 
 
@@ -339,7 +349,7 @@ def api_close_run(
 ):
     u = _user(authorization, x_token, write=True)
     item = twist_svc.close_run(conn(), run_id, u["username"])
-    conn().commit()
+    _commit()
     return {"ok": True, "item": item}
 
 
@@ -384,7 +394,7 @@ def api_create_reel(
         u["username"],
         body.require_closed,
     )
-    conn().commit()
+    _commit()
     return {"ok": True, "item": item}
 
 
@@ -401,7 +411,7 @@ def api_reel_bay(
 ):
     u = _user(authorization, x_token, write=True)
     item = reel_svc.assign_bay(conn(), reel_id, body.bay_code, u["username"])
-    conn().commit()
+    _commit()
     return {"ok": True, "item": item}
 
 
@@ -441,7 +451,7 @@ def api_proof_create(
         item = proof_svc.create_formal(
             conn(), body.test_code, body.reel_id, body.break_kn, body.elongation_pct, u["username"]
         )
-    conn().commit()
+    _commit()
     return {"ok": True, "item": item}
 
 
@@ -453,7 +463,7 @@ def api_proof_promote(
 ):
     u = _user(authorization, x_token, write=True)
     item = proof_svc.promote_shadow(conn(), test_id, u["username"])
-    conn().commit()
+    _commit()
     return {"ok": True, "item": item}
 
 
@@ -503,7 +513,7 @@ def api_cut_create(
         item = cutship_svc.create_formal(
             conn(), body.order_code, body.reel_id, body.cut_m, body.dest, u["username"], body.note
         )
-    conn().commit()
+    _commit()
     return {"ok": True, "item": item}
 
 
@@ -515,7 +525,7 @@ def api_cut_promote(
 ):
     u = _user(authorization, x_token, write=True)
     item = cutship_svc.promote_shadow(conn(), order_id, u["username"])
-    conn().commit()
+    _commit()
     return {"ok": True, "item": item}
 
 
@@ -544,7 +554,7 @@ def api_stub_torque(
 ):
     _user(authorization, x_token, write=True)
     item = stubs_torque.set_connected(conn(), body.connected, body.note)
-    conn().commit()
+    _commit()
     return {"ok": True, "item": item}
 
 
@@ -556,7 +566,7 @@ def api_stub_dens(
 ):
     _user(authorization, x_token, write=True)
     item = stubs_dens.set_connected(conn(), body.connected, body.note)
-    conn().commit()
+    _commit()
     return {"ok": True, "item": item}
 
 

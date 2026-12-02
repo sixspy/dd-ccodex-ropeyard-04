@@ -120,23 +120,47 @@ def add_reading(
     actor: str,
     source: str = "人工",
 ) -> dict:
-    run = get_run(conn, run_id)
-    assert_run_open_for_reading(run)
-    assert_tpi_sane(float(run["target_tpi"]), float(tpi_value))  # type: ignore[index]
-    if tension_n < 0:
-        raise RuleError("张力无效")
-    seq_row = conn.execute(
-        "SELECT COALESCE(MAX(seq),0) AS m FROM twist_readings WHERE run_id=?",
-        (run_id,),
-    ).fetchone()
-    seq = int(seq_row["m"]) + 1
-    conn.execute(
-        "INSERT INTO twist_readings(run_id,seq,tpi_value,tension_n,captured_at,source) VALUES(?,?,?,?,?,?)",
-        (run_id, seq, float(tpi_value), float(tension_n), _now(), source),
-    )
-    rid = conn.execute("SELECT last_insert_rowid() AS i").fetchone()["i"]
-    audit_svc.write(conn, actor, "add_reading", f"run:{run_id}", f"seq={seq} tpi={tpi_value}")
-    return row_dict(conn.execute("SELECT * FROM twist_readings WHERE id=?", (rid,)).fetchone())  # type: ignore[return-value]
+    """路径甲：结批只读校验与正式读数写入同一数据库事务拦截。
+
+    与结批共用同一把机次锁，整个临界区在共享连接写序列化内执行：
+    锁内重读结批戳，已结批整笔拒写并留可见拒写痕，
+    正式读数表保持零新增行；不落地任何影子读数。
+    """
+    with locks_svc.DB_WRITE:
+        key = locks_svc.run_lock_key(run_id)
+        try:
+            locks_svc.acquire(conn, key, actor, "补记捻度读数")
+        except RuleError as e:
+            audit_svc.write(
+                conn, actor, "reading_rejected", f"run:{run_id}", f"拒写: {e} tpi={tpi_value}"
+            )
+            raise
+        try:
+            run = get_run(conn, run_id)  # 锁内重读，结批戳与读数序同一事务对齐
+            try:
+                assert_run_open_for_reading(run)
+            except RuleError as e:
+                audit_svc.write(
+                    conn, actor, "reading_rejected", f"run:{run_id}", f"拒写: {e} tpi={tpi_value}"
+                )
+                raise
+            assert_tpi_sane(float(run["target_tpi"]), float(tpi_value))  # type: ignore[index]
+            if tension_n < 0:
+                raise RuleError("张力无效")
+            seq_row = conn.execute(
+                "SELECT COALESCE(MAX(seq),0) AS m FROM twist_readings WHERE run_id=?",
+                (run_id,),
+            ).fetchone()
+            seq = int(seq_row["m"]) + 1
+            conn.execute(
+                "INSERT INTO twist_readings(run_id,seq,tpi_value,tension_n,captured_at,source) VALUES(?,?,?,?,?,?)",
+                (run_id, seq, float(tpi_value), float(tension_n), _now(), source),
+            )
+            rid = conn.execute("SELECT last_insert_rowid() AS i").fetchone()["i"]
+            audit_svc.write(conn, actor, "add_reading", f"run:{run_id}", f"seq={seq} tpi={tpi_value}")
+            return row_dict(conn.execute("SELECT * FROM twist_readings WHERE id=?", (rid,)).fetchone())  # type: ignore[return-value]
+        finally:
+            locks_svc.release(conn, key, actor)
 
 
 def feed_meters(conn: sqlite3.Connection, run_id: int, spool_id: int, meters: float, actor: str) -> dict:
@@ -164,29 +188,31 @@ def feed_meters(conn: sqlite3.Connection, run_id: int, spool_id: int, meters: fl
 
 
 def close_run(conn: sqlite3.Connection, run_id: int, actor: str) -> dict:
-    run = get_run(conn, run_id)
-    if not run:
-        raise RuleError("机次不存在")
-    if int(run["closed"]):
-        return run
-    readings = list_readings(conn, run_id)
-    if len(readings) < 2:
-        raise RuleError("至少两笔捻度读数方可结批")
-    key = locks_svc.run_lock_key(run_id)
-    locks_svc.acquire(conn, key, actor, "机次结批")
-    try:
-        conn.execute(
-            "UPDATE twist_runs SET closed=1, status=?, closed_at=?, operator=? WHERE id=?",
-            ("已结批", _now(), actor, run_id),
-        )
-        conn.execute(
-            "UPDATE machines SET status=? WHERE id=?",
-            ("空闲", run["machine_id"]),
-        )
-        audit_svc.write(conn, actor, "close_run", run["run_code"], f"readings={len(readings)}")
-    finally:
-        locks_svc.release(conn, key, actor)
-    return get_run(conn, run_id)  # type: ignore[return-value]
+    """结批盖戳：与补记共用机次锁，整个临界区在共享连接写序列化内执行。"""
+    with locks_svc.DB_WRITE:
+        run = get_run(conn, run_id)
+        if not run:
+            raise RuleError("机次不存在")
+        if int(run["closed"]):
+            return run
+        readings = list_readings(conn, run_id)
+        if len(readings) < 2:
+            raise RuleError("至少两笔捻度读数方可结批")
+        key = locks_svc.run_lock_key(run_id)
+        locks_svc.acquire(conn, key, actor, "机次结批")
+        try:
+            conn.execute(
+                "UPDATE twist_runs SET closed=1, status=?, closed_at=?, operator=? WHERE id=?",
+                ("已结批", _now(), actor, run_id),
+            )
+            conn.execute(
+                "UPDATE machines SET status=? WHERE id=?",
+                ("空闲", run["machine_id"]),
+            )
+            audit_svc.write(conn, actor, "close_run", run["run_code"], f"readings={len(readings)}")
+        finally:
+            locks_svc.release(conn, key, actor)
+        return get_run(conn, run_id)  # type: ignore[return-value]
 
 
 def run_detail(conn: sqlite3.Connection, run_id: int) -> dict[str, Any]:
@@ -198,6 +224,7 @@ def run_detail(conn: sqlite3.Connection, run_id: int) -> dict[str, Any]:
         "readings": list_readings(conn, run_id),
         "links": list_links(conn, run_id),
         "avg_tpi": _avg_tpi(list_readings(conn, run_id)),
+        "reading_locked": bool(int(run["closed"])),  # 结批后读数序只读，页面据此关停补记
     }
 
 

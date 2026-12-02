@@ -113,13 +113,16 @@ const ViewTwistBoard = {
       </table>
     </div>
     <div class="panel" v-if="detail">
-      <h2>机次详情 · 均捻 {{ detail.avg_tpi }}</h2>
-      <div class="row">
+      <h2>机次详情 · 均捻 {{ detail.avg_tpi }}
+        <span class="tag" :class="detail.reading_locked ? '' : 'ok'">{{ detail.reading_locked ? '已结批·读数只读' : '运转中·可记读数' }}</span>
+      </h2>
+      <div class="row" v-if="!detail.reading_locked">
         <label>机次ID<input v-model.number="readForm.run_id"/></label>
         <label>捻度<input type="number" step="0.1" v-model.number="readForm.tpi_value"/></label>
         <label>张力N<input type="number" v-model.number="readForm.tension_n"/></label>
         <button class="btn" @click="addReading">记读数</button>
       </div>
+      <p v-else style="color:#9aadc2">机次已结批盖戳，捻度读数只读，禁止补记；补记攻击将被拒写并留审计痕。</p>
       <table>
         <thead><tr><th>序</th><th>捻度</th><th>张力</th><th>来源</th><th>时间</th></tr></thead>
         <tbody>
